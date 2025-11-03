@@ -1,0 +1,190 @@
+# Vortex QuestaSim Makefile
+# Purpose: Compile and simulate Vortex RTL with QuestaSim
+
+# Detect if we're in build32 or build64
+CUR_PATH := $(shell pwd)
+ifneq (,$(findstring build32,$(CUR_PATH)))
+    XLEN := 32
+    VORTEX_BUILD := $(shell cd $(CURDIR)/../../../ && pwd)
+else ifneq (,$(findstring build64,$(CUR_PATH)))
+    XLEN := 64
+    VORTEX_BUILD := $(shell cd $(CURDIR)/../../../ && pwd)
+else
+    # Default to 32-bit if not in build directory
+    XLEN := 32
+    VORTEX_BUILD := $(VORTEX_ROOT)/build32
+endif
+
+# Paths - Fixed to point to actual source location
+# We're in build32/verification/sim/questa, need to go up to vortex root
+VORTEX_ROOT := $(shell cd $(CURDIR)/../../../.. && pwd)
+RTL_DIR := $(VORTEX_ROOT)/hw/rtl
+DPI_DIR := $(VORTEX_ROOT)/hw/dpi
+TB_DIR := $(CURDIR)/tb
+SCRIPT_DIR := $(CURDIR)/scripts
+WORK_DIR := $(CURDIR)/work
+
+# QuestaSim settings
+VLIB := vlib
+VMAP := vmap
+VLOG := vlog
+VCOM := vcom
+VSIM := vsim
+
+# Library name
+LIB := vortex_lib
+
+# Compilation flags
+VLOG_FLAGS := -sv
+VLOG_FLAGS += -timescale=1ns/1ps
+VLOG_FLAGS += +define+SIMULATION
+VLOG_FLAGS += +define+XLEN_$(XLEN)
+VLOG_FLAGS += +define+EXT_TEX_DISABLE  # Disable texture extension
+VLOG_FLAGS += +define+EXT_RASTER_DISABLE  # Disable raster extension
+VLOG_FLAGS += +define+EXT_ROP_DISABLE  # Disable ROP extension
+VLOG_FLAGS += +define+EXT_IOMMU_DISABLE  # Disable IOMMU
+VLOG_FLAGS += -suppress 2583  # Suppress "extra semicolon" warnings
+VLOG_FLAGS += -suppress 13314 # Suppress "parameter not used" warnings
+VLOG_FLAGS += -suppress 2730  # Suppress "undefined variable" for disabled extensions
+
+# Include directories
+VLOG_FLAGS += +incdir+$(RTL_DIR)
+VLOG_FLAGS += +incdir+$(RTL_DIR)/libs
+VLOG_FLAGS += +incdir+$(RTL_DIR)/interfaces
+VLOG_FLAGS += +incdir+$(RTL_DIR)/core
+VLOG_FLAGS += +incdir+$(RTL_DIR)/mem
+VLOG_FLAGS += +incdir+$(RTL_DIR)/cache
+VLOG_FLAGS += +incdir+$(RTL_DIR)/fpu
+VLOG_FLAGS += +incdir+$(DPI_DIR)
+
+# Get number of cores for compilation (override with NUM_CORES=X)
+NUM_CORES ?= 2
+VLOG_FLAGS += +define+NUM_CORES=$(NUM_CORES)
+
+# DPI compilation flags
+DPI_FLAGS := -dpiheader work/dpi_types.h
+
+# C++ compilation flags for DPI
+CXX := g++
+CXXFLAGS := -fPIC -std=c++11 -Wall
+CXXFLAGS += -I$(DPI_DIR)
+CXXFLAGS += -I$(WORK_DIR)
+CXXFLAGS += -I$(QUESTASIM_HOME)/include
+
+# Simulation flags
+VSIM_FLAGS := -lib $(LIB)
+VSIM_FLAGS += -c  # Command line mode (remove for GUI)
+VSIM_FLAGS += -do "run -all; quit -f"
+
+# Waveform generation (set WAVES=1 to enable)
+ifdef WAVES
+    VSIM_FLAGS += -do "log -r /*; run -all; quit -f"
+endif
+
+# File lists
+RTL_FLIST := $(WORK_DIR)/rtl_files.f
+DPI_SRCS := $(DPI_DIR)/util_dpi.cpp $(DPI_DIR)/float_dpi.cpp
+
+# Targets
+.PHONY: all help clean compile sim lib flist
+
+all: compile
+
+help:
+	@echo "Vortex QuestaSim Makefile"
+	@echo ""
+	@echo "Targets:"
+	@echo "  make lib           - Create QuestaSim library"
+	@echo "  make flist         - Generate RTL file list"
+	@echo "  make compile       - Compile RTL and DPI"
+	@echo "  make sim           - Run simulation"
+	@echo "  make all           - Compile everything (default)"
+	@echo "  make clean         - Remove generated files"
+	@echo ""
+	@echo "Options:"
+	@echo "  XLEN=32|64        - Set XLEN (auto-detected: $(XLEN))"
+	@echo "  NUM_CORES=N       - Set number of cores (default: 2)"
+	@echo "  WAVES=1           - Enable waveform generation"
+	@echo "  GUI=1             - Run in GUI mode"
+	@echo ""
+	@echo "Examples:"
+	@echo "  make compile NUM_CORES=4 XLEN=32"
+	@echo "  make sim WAVES=1 GUI=1"
+
+# Create library
+lib:
+	@echo "Creating QuestaSim library: $(LIB)"
+	@mkdir -p $(WORK_DIR)
+	@rm -rf $(WORK_DIR)/$(LIB)
+	$(VLIB) $(WORK_DIR)/$(LIB)
+	$(VMAP) work $(WORK_DIR)/$(LIB)
+	@echo "Library created successfully"
+
+# Generate RTL file list
+flist: lib
+	@echo "Generating RTL file list..."
+	@python3 $(SCRIPT_DIR)/generate_flist.py $(RTL_DIR) $(RTL_FLIST) $(XLEN)
+
+# Compile RTL
+compile_rtl: flist
+	@echo "Compiling RTL files (XLEN=$(XLEN), NUM_CORES=$(NUM_CORES))..."
+	$(VLOG) $(VLOG_FLAGS) $(DPI_FLAGS) -work $(LIB) -f $(RTL_FLIST)
+	@echo "RTL compilation complete"
+
+# Compile DPI
+compile_dpi: lib
+	@echo "Compiling DPI sources..."
+	$(VLOG) $(VLOG_FLAGS) $(DPI_FLAGS) -work $(LIB) $(DPI_DIR)/util_dpi.vh $(DPI_DIR)/float_dpi.vh
+	@echo "DPI compilation complete"
+
+# Compile testbench
+compile_tb: compile_rtl compile_dpi
+	@echo "Compiling testbench..."
+	@if [ -f $(TB_DIR)/tb_top.sv ]; then \
+		$(VLOG) $(VLOG_FLAGS) -work $(LIB) $(TB_DIR)/tb_top.sv; \
+		echo "Testbench compilation complete"; \
+	else \
+		echo "Warning: No testbench found at $(TB_DIR)/tb_top.sv"; \
+		echo "You'll need to create a testbench to run simulation"; \
+	fi
+
+# Compile everything
+compile: lib compile_dpi compile_rtl compile_tb
+	@echo ""
+	@echo "===================================="
+	@echo "Compilation successful!"
+	@echo "XLEN: $(XLEN)"
+	@echo "NUM_CORES: $(NUM_CORES)"
+	@echo "Library: $(LIB)"
+	@echo "===================================="
+
+# Run simulation
+sim: compile
+	@echo "Running simulation..."
+	@if [ -f $(TB_DIR)/tb_top.sv ]; then \
+		$(VSIM) $(VSIM_FLAGS) tb_top; \
+	else \
+		echo "Error: No testbench found. Cannot run simulation."; \
+		echo "Create $(TB_DIR)/tb_top.sv first."; \
+		exit 1; \
+	fi
+
+# Clean generated files
+clean:
+	@echo "Cleaning generated files..."
+	rm -rf $(WORK_DIR)
+	rm -rf transcript
+	rm -rf vsim.wlf
+	rm -rf *.vcd
+	@echo "Clean complete"
+
+# Info target
+info:
+	@echo "Configuration:"
+	@echo "  VORTEX_ROOT : $(VORTEX_ROOT)"
+	@echo "  VORTEX_BUILD: $(VORTEX_BUILD)"
+	@echo "  RTL_DIR     : $(RTL_DIR)"
+	@echo "  DPI_DIR     : $(DPI_DIR)"
+	@echo "  XLEN        : $(XLEN)"
+	@echo "  NUM_CORES   : $(NUM_CORES)"
+	@echo "  LIB         : $(LIB)"
